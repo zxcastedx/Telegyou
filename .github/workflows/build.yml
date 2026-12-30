@@ -1,4 +1,5 @@
 name: Build Telegyou
+# Trigger refresh after GitHub Actions was enabled.
 
 permissions:
   contents: read
