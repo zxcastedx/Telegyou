@@ -25,18 +25,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
-      - name: Check optional API keys
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_HASH: ${{ secrets.APP_HASH }}
-        run: |
-          if [ -z "$APP_ID" ] && [ -z "$APP_HASH" ]; then
-            echo "API key secrets are not configured; keeping the credentials already present in BuildVars.java."
-            exit 0
-          fi
-          case "$APP_ID" in ''|*[!0-9]*) echo "::error::APP_ID must be numeric when configured"; exit 1;; esac
-          if ! [[ "$APP_HASH" =~ ^[0-9a-fA-F]{32}$ ]]; then echo "::error::APP_HASH must contain exactly 32 hexadecimal characters when configured"; exit 1; fi
-
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
 
@@ -56,36 +44,6 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: gradle
-
-      - name: Put optional API keys
-        if: ${{ secrets.APP_ID != '' && secrets.APP_HASH != '' }}
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_HASH: ${{ secrets.APP_HASH }}
-        run: |
-          APP_ID=$(echo "$APP_ID" | tr -d '[:space:]')
-          APP_HASH=$(echo "$APP_HASH" | tr -d '[:space:]')
-          printf 'APP_ID = %s\\nAPP_HASH = %s\\n' "$APP_ID" "$APP_HASH" > API_KEYS
-          export APP_ID APP_HASH
-          python - <<'PY'
-          import os
-          from pathlib import Path
-          import re
-
-          path = Path("TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java")
-          source = path.read_text(encoding="utf-8")
-          replacements = [
-              (r"public static int APP_ID = [0-9]+;", f"public static int APP_ID = {os.environ['APP_ID']};"),
-              (r'public static String APP_HASH = "[0-9a-fA-F]+";', f'public static String APP_HASH = "{os.environ["APP_HASH"]}";'),
-          ]
-          for pattern, replacement in replacements:
-              source, count = re.subn(pattern, replacement, source)
-              if count != 1:
-                  raise SystemExit(f"Expected exactly one BuildVars match for {pattern!r}; found {count}")
-          path.write_text(source, encoding="utf-8")
-          PY
-          grep -F "public static int APP_ID = $APP_ID;" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-          grep -F "public static String APP_HASH = \"$APP_HASH\";" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
 
       - name: Configure and validate APK signing key
         env:
