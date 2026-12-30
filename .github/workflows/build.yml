@@ -1,4 +1,12 @@
 name: Build Telegyou
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegyou-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: [master, 'fix/**']
@@ -100,7 +108,7 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --max-workers=2 \
+          ./gradlew --no-daemon --stacktrace --max-workers=2 \
             -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" \
             -PRELEASE_STORE_PASSWORD="${RELEASE_STORE_PASSWORD:-android}" \
             -PRELEASE_KEY_PASSWORD="${RELEASE_KEY_PASSWORD:-android}" \
@@ -122,9 +130,16 @@ jobs:
             exit 1
           fi
           : > signature-report.txt
+          echo "Commit: $GITHUB_SHA" | tee -a signature-report.txt
+          echo "Workflow: $GITHUB_WORKFLOW" | tee -a signature-report.txt
+          echo "Run: $GITHUB_RUN_ID" | tee -a signature-report.txt
+          echo "Built at (UTC): $(date -u +%FT%TZ)" | tee -a signature-report.txt
           for APK in "${APKS[@]}"; do
             echo "===== $APK =====" | tee -a signature-report.txt
             "$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1 | tee -a signature-report.txt
+            AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+            "$AAPT" dump badging "$APK" | grep -m1 '^package:' | tee -a signature-report.txt
+            sha256sum "$APK" | tee -a signature-report.txt
           done
           echo "All generated RELEASE APKs passed apksigner verification."
 
@@ -135,6 +150,7 @@ jobs:
             TMessagesProj_App/build/outputs/apk/**/*.apk
             signature-report.txt
           if-no-files-found: error
+          retention-days: 14
 
   plugins:
     # Second build in parallel: Telegyou + plugins (feature of exteraGram, exteraSquad)
