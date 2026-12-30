@@ -1,7 +1,16 @@
 name: Build Telegyou
+# Trigger refresh after GitHub Actions was enabled.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: telegyou-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
-    branches: [master]
+    branches: [master, 'fix/**']
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -9,21 +18,13 @@ on:
       plugins:
         description: 'Also build Telegyou + plugins'
         type: boolean
-        default: true
+        default: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
-      - name: Check keys
-        env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_HASH: ${{ secrets.APP_HASH }}
-        run: |
-          case "$APP_ID" in ''|*[!0-9]*) echo "::error::Секрет APP_ID пустой или в нём не только цифры"; exit 1;; esac
-          if [ -z "$APP_HASH" ]; then echo "::error::Секрет APP_HASH пустой"; exit 1; fi
-
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
 
@@ -44,17 +45,26 @@ jobs:
           java-version: 17
           cache: gradle
 
-      - name: Put API keys
+      - name: Configure and validate APK signing key
         env:
-          APP_ID: ${{ secrets.APP_ID }}
-          APP_HASH: ${{ secrets.APP_HASH }}
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
         run: |
-          APP_ID=$(echo "$APP_ID" | tr -d '[:space:]')
-          APP_HASH=$(echo "$APP_HASH" | tr -d '[:space:]')
-          printf '%s = %s\n' "APP_ID" "$APP_ID" "APP_HASH" "$APP_HASH" > API_KEYS
-          F=TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
-          sed -i "s/APP_ID = [0-9]*;/APP_ID = $APP_ID;/" $F || true
-          sed -i "s/APP_HASH = \"[0-9a-f]*\";/APP_HASH = \"$APP_HASH\";/" $F || true
+          KEYSTORE="TMessagesProj/config/release.keystore"
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            echo "Using the repository's private signing keystore from Actions Secrets."
+          else
+            echo "::warning::SIGNING_KEYSTORE_BASE64 is not configured; using the legacy keystore tracked in the repository. Replace it before publishing releases."
+          fi
+          STORE_PASSWORD="${RELEASE_STORE_PASSWORD:-android}"
+          KEY_PASSWORD="${RELEASE_KEY_PASSWORD:-android}"
+          KEY_ALIAS="${RELEASE_KEY_ALIAS:-androidkey}"
+          keytool -list -keystore "$KEYSTORE" -storepass "$STORE_PASSWORD" \
+            -alias "$KEY_ALIAS" -keypass "$KEY_PASSWORD" >/dev/null
+          echo "Signing keystore and alias validated."
 
       - name: Apply Telegyou mod
         run: bash telegyou-mod.sh && bash telegyou-ui.sh
@@ -73,17 +83,67 @@ jobs:
           if [ -n "$NDK" ]; then $SDKM "ndk;$NDK"; fi
 
       - name: Build APK
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" assembleAfatDebug
+          ./gradlew --no-daemon --stacktrace --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" \
+            -PRELEASE_STORE_PASSWORD="${RELEASE_STORE_PASSWORD:-android}" \
+            -PRELEASE_KEY_PASSWORD="${RELEASE_KEY_PASSWORD:-android}" \
+            -PRELEASE_KEY_ALIAS="${RELEASE_KEY_ALIAS:-androidkey}" \
+            assembleAfatRelease
+
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found in the Android SDK build-tools."
+            exit 1
+          fi
+          mapfile -t APKS < <(find TMessagesProj_App/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::No APK files were produced."
+            exit 1
+          fi
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          if [ -z "$AAPT" ]; then
+            echo "::error::aapt was not found in the Android SDK build-tools."
+            exit 1
+          fi
+          : > signature-report.txt
+          echo "Commit: $GITHUB_SHA" | tee -a signature-report.txt
+          echo "Workflow: $GITHUB_WORKFLOW" | tee -a signature-report.txt
+          echo "Run: $GITHUB_RUN_ID" | tee -a signature-report.txt
+          echo "Built at (UTC): $(date -u +%FT%TZ)" | tee -a signature-report.txt
+          for APK in "${APKS[@]}"; do
+            echo "===== $APK =====" | tee -a signature-report.txt
+            "$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1 | tee -a signature-report.txt
+            PACKAGE_LINE="$("$AAPT" dump badging "$APK" | grep -m1 '^package:')"
+            echo "$PACKAGE_LINE" | tee -a signature-report.txt
+            if ! grep -q "name='com.telegyou.app'" <<< "$PACKAGE_LINE"; then
+              echo "::error::Unexpected Telegyou applicationId in $APK"
+              exit 1
+            fi
+            sha256sum "$APK" | tee -a signature-report.txt
+          done
+          echo "All generated RELEASE APKs passed apksigner verification."
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Telegyou-apk
-          path: TMessagesProj_App/build/outputs/apk/**/*.apk
+          name: Telegyou-release-apk
+          path: |
+            TMessagesProj_App/build/outputs/apk/**/*.apk
+            signature-report.txt
+          if-no-files-found: error
+          retention-days: 14
 
   plugins:
     # Second build in parallel: Telegyou + plugins (feature of exteraGram, exteraSquad)
-    if: ${{ github.event_name == 'push' || inputs.plugins }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.plugins }}
     uses: ./.github/workflows/build-plugins.yml
     secrets: inherit
