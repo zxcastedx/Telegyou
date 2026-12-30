@@ -56,6 +56,27 @@ jobs:
           sed -i "s/APP_ID = [0-9]*;/APP_ID = $APP_ID;/" $F || true
           sed -i "s/APP_HASH = \"[0-9a-f]*\";/APP_HASH = \"$APP_HASH\";/" $F || true
 
+      - name: Configure and validate APK signing key
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          KEYSTORE="TMessagesProj/config/release.keystore"
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ]; then
+            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+            echo "Using the repository's private signing keystore from Actions Secrets."
+          else
+            echo "::warning::SIGNING_KEYSTORE_BASE64 is not configured; using the legacy keystore tracked in the repository. Replace it before publishing releases."
+          fi
+          STORE_PASSWORD="${RELEASE_STORE_PASSWORD:-android}"
+          KEY_PASSWORD="${RELEASE_KEY_PASSWORD:-android}"
+          KEY_ALIAS="${RELEASE_KEY_ALIAS:-androidkey}"
+          keytool -list -keystore "$KEYSTORE" -storepass "$STORE_PASSWORD" \
+            -alias "$KEY_ALIAS" -keypass "$KEY_PASSWORD" >/dev/null
+          echo "Signing keystore and alias validated."
+
       - name: Apply Telegyou mod
         run: bash telegyou-mod.sh && bash telegyou-ui.sh
 
@@ -73,14 +94,47 @@ jobs:
           if [ -n "$NDK" ]; then $SDKM "ndk;$NDK"; fi
 
       - name: Build APK
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" assembleAfatDebug
+          ./gradlew --no-daemon --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g" \
+            -PRELEASE_STORE_PASSWORD="${RELEASE_STORE_PASSWORD:-android}" \
+            -PRELEASE_KEY_PASSWORD="${RELEASE_KEY_PASSWORD:-android}" \
+            -PRELEASE_KEY_ALIAS="${RELEASE_KEY_ALIAS:-androidkey}" \
+            assembleAfatDebug
+
+      - name: Verify APK signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner was not found in the Android SDK build-tools."
+            exit 1
+          fi
+          mapfile -t APKS < <(find TMessagesProj_App/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::No APK files were produced."
+            exit 1
+          fi
+          : > signature-report.txt
+          for APK in "${APKS[@]}"; do
+            echo "===== $APK =====" | tee -a signature-report.txt
+            "$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1 | tee -a signature-report.txt
+          done
+          echo "All generated APKs passed apksigner verification."
 
       - uses: actions/upload-artifact@v4
         with:
           name: Telegyou-apk
-          path: TMessagesProj_App/build/outputs/apk/**/*.apk
+          path: |
+            TMessagesProj_App/build/outputs/apk/**/*.apk
+            signature-report.txt
+          if-no-files-found: error
 
   plugins:
     # Second build in parallel: Telegyou + plugins (feature of exteraGram, exteraSquad)
