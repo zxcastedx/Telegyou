@@ -146,6 +146,11 @@ jobs:
             echo "::error::No APK files were produced."
             exit 1
           fi
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          if [ -z "$AAPT" ]; then
+            echo "::error::aapt was not found in the Android SDK build-tools."
+            exit 1
+          fi
           : > signature-report.txt
           echo "Commit: $GITHUB_SHA" | tee -a signature-report.txt
           echo "Workflow: $GITHUB_WORKFLOW" | tee -a signature-report.txt
@@ -154,8 +159,12 @@ jobs:
           for APK in "${APKS[@]}"; do
             echo "===== $APK =====" | tee -a signature-report.txt
             "$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1 | tee -a signature-report.txt
-            AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)"
-            "$AAPT" dump badging "$APK" | grep -m1 '^package:' | tee -a signature-report.txt
+            PACKAGE_LINE="$("$AAPT" dump badging "$APK" | grep -m1 '^package:')"
+            echo "$PACKAGE_LINE" | tee -a signature-report.txt
+            if ! grep -q "name='org.telegram.messenger'" <<< "$PACKAGE_LINE"; then
+              echo "::error::Unexpected applicationId in $APK"
+              exit 1
+            fi
             sha256sum "$APK" | tee -a signature-report.txt
           done
           echo "All generated RELEASE APKs passed apksigner verification."
