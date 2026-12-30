@@ -17,7 +17,7 @@ on:
       plugins:
         description: 'Also build Telegyou + plugins'
         type: boolean
-        default: true
+        default: false
 
 jobs:
   build:
@@ -171,6 +171,6 @@ jobs:
 
   plugins:
     # Second build in parallel: Telegyou + plugins (feature of exteraGram, exteraSquad)
-    if: ${{ github.event_name == 'push' || inputs.plugins }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.plugins }}
     uses: ./.github/workflows/build-plugins.yml
     secrets: inherit
