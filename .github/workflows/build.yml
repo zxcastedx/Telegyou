@@ -125,8 +125,8 @@ jobs:
             "$APKSIGNER" verify --verbose --print-certs "$APK" 2>&1 | tee -a signature-report.txt
             PACKAGE_LINE="$("$AAPT" dump badging "$APK" | grep -m1 '^package:')"
             echo "$PACKAGE_LINE" | tee -a signature-report.txt
-            if ! grep -q "name='org.telegram.messenger'" <<< "$PACKAGE_LINE"; then
-              echo "::error::Unexpected applicationId in $APK"
+            if ! grep -q "name='com.telegyou.app'" <<< "$PACKAGE_LINE"; then
+              echo "::error::Unexpected Telegyou applicationId in $APK"
               exit 1
             fi
             sha256sum "$APK" | tee -a signature-report.txt
